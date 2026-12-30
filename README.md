@@ -97,21 +97,23 @@ Use `QUIT` to disconnect from `redis-cli`.
 
 ## Tests
 
-Build and run the parser and serializer unit tests:
+Run all three unit suites in Debug so the parser and keyspace assertions are active.
 
 ```bash
-cmake --build build --target array_parser_tests serializer_tests
-./build/array_parser_tests
-./build/serializer_tests
+cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-debug --target array_parser_tests serializer_tests keyspace_tests -j 4
+(cd build-debug && ctest --output-on-failure)
 ```
+
+See the [Project 1 baseline](docs/project-1/README.md#milestone-0-results) for the GET benchmark and copy analysis.
 
 The repository also includes a server integration script. Run the server in one terminal, then run this from another:
 
 ```bash
-python3 tester.py --port 6969
+python3 tests/integration.py --port 6969
 ```
 
-The integration script currently expects simultaneous client connections, which the server does not yet handle. The server processes one connected client at a time, so this check will time out when it tries to use a second client before the first disconnects.
+Run the suite against an empty server. It checks sequential connections, fragmented and pipelined requests, protocol errors and binary round trips. The initial DBSIZE check assumes no pre-existing keys.
 
 ## Current limitations
 

@@ -5,9 +5,10 @@
 
 using namespace std;
 
-const string INVALID_COMMAND_STRING = "Invalid command";
-const string NO_COMMAND = "Null command";
-const string UNKNOWN_COMMAND_STRING = "Unknown command";
+const string INVALID_COMMAND_STRING = "ERR invalid command";
+const string NO_COMMAND = "ERR null command";
+const string UNKNOWN_COMMAND_STRING = "ERR unknown command";
+
 // helper function
 respValueStruct makeUnknownCommandError(){
 
