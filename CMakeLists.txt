@@ -127,3 +127,18 @@ target_compile_options(serializer_tests PRIVATE
     -Wextra
     -Wpedantic
 )
+
+add_executable(keyspace_tests
+    tests/keyspace_test.cpp
+    src/storage/keyspace.cpp
+)
+target_include_directories(keyspace_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(keyspace_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(benchmark benchmarking/benchmark.cpp)
+target_compile_options(benchmark PRIVATE -Wall -Wextra -Wpedantic)
+
+enable_testing()
+add_test(NAME parser_tests COMMAND array_parser_tests)
+add_test(NAME serializer_tests COMMAND serializer_tests)
+add_test(NAME keyspace_tests COMMAND keyspace_tests)

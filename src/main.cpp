@@ -5,7 +5,10 @@
 #include <cerrno>
 #include <cstring>
 #include <vector>
+#include <memory> // Keep each parser alive when the client vector moves.
+#include <utility> // Move the client's parser into the vector.
 #include <csignal>
+#include<sys/epoll.h>
 
 #include "protocol/resp_protocol.hpp"
 #include "protocol/resp_serializer.hpp"
@@ -23,7 +26,10 @@ struct connectedClientsInfo
 {
     int fileDescriptor;
     sockaddr_in socketAddress;
-    // socklen_t socketLength;
+    unique_ptr<RespProtocol> protocol = make_unique<RespProtocol>(4096); // Preserve partial requests between events.
+    string responseBytes; // Keep replies until the client can receive them.
+    size_t totalBytesWritten = 0; // Resume after the last successful send.
+    bool protocolFailed = false; // Close after sending a protocol error.
 };
 void signalHandler(int)
 {
@@ -33,7 +39,7 @@ void signalHandler(int)
 int createSocket()
 {
     // creating a scoket returns a file descriptor for the socket
-    int fileDescriptor = socket(AF_INET, SOCK_STREAM, 0);
+    int fileDescriptor = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     return fileDescriptor;
 }
 
@@ -44,16 +50,31 @@ int bindSocket(int fileDescriptor, struct sockaddr *pointer, socklen_t socketLen
 
 int main(int argc, char *argv[])
 {
+    // create a epoll instance for handling concurrent requests in a single thread scenario
+    int epollFileDescriptor = epoll_create1(0);
+
+    // catch error while creating the epoll instance
+    if(epollFileDescriptor == -1)
+    {
+        int error = errno;
+        cerr << error <<endl;
+        cout<<"error creating epoll instance"<<endl;
+        return 0;
+    }
+    // this is used for storing the sockets which are ready to be processed, ie they have data recd. by them
+    struct epoll_event eventBuffer[64];
+
     struct sigaction sa{};
     sa.sa_handler = signalHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
+    sa.sa_flags = SA_RESTART;
 
     sigaction(SIGINT, &sa, nullptr);
 
     std::cout << "Redis from scratch\n";
 
     int fileDescriptor = createSocket();
+    
     if (fileDescriptor == -1)
     {
         int savedError = errno;
@@ -115,6 +136,19 @@ int main(int argc, char *argv[])
     }
     else
         cout << "Listening on socket created and bound to port........" << endl;
+
+    // Watch the listener for incoming connections in level-triggered mode.
+    struct epoll_event ev{}; // Clear the event mask and data before registration.
+    ev.events = EPOLLIN;
+    ev.data.fd = fileDescriptor;
+    int statusOfEpollRegistration = epoll_ctl(epollFileDescriptor,EPOLL_CTL_ADD,fileDescriptor,&ev);
+    if(statusOfEpollRegistration == -1)
+    {
+        int error = errno;
+        cerr<<error<<endl;
+        cout<<"Error registering socket onto epoll"<<endl;
+        return 0;
+    }
     // listen for a Ctrl+C and exit the server gracefully.
     // signal(SIGINT,(sighandler_t)signalHandler); // typecast to 'sighandler_t' type
 
@@ -126,228 +160,203 @@ int main(int argc, char *argv[])
     Keyspace keyspace = Keyspace();
     // pass this same instance of keyspace to comamnd_dispatcher costructor
     commandDispatcher dispatcher = commandDispatcher(keyspace);
-    while (true)
+    while (!SIGINT_SIGNAL)
     {
-        // pass in empty addr and socklen for the OS to fill them in
-        sockaddr_in peerSocket;
-        socklen_t peerSocketLength = sizeof(peerSocket);
-        int newSocket = accept(fileDescriptor, (struct sockaddr *)&peerSocket, &peerSocketLength);
-        // this insatnce belongs to that particular client
-        RespProtocol protocol(4096);
-        bool skipClient = false;
-        if (SIGINT_SIGNAL == 1)
+        // vector<epoll_event>eventBuffer(64);
+        // epoll wait on the main loop
+        int n = epoll_wait(epollFileDescriptor,eventBuffer,64,100);
+        // if n == -1 error
+        if(n == -1)
+        {
+            int error = errno;
+            if(errno == EINTR)
+                continue;
+            cerr<<error<<endl;
+            cout<<"error in epoll_wait"<<endl;
             break;
-        if (newSocket == -1)
-        {
-            if (errno == EINTR)
-            {
-                if (SIGINT_SIGNAL)
-                    break;
-                else
-                    continue;
-            }
-            cout << "Error accepting connection from client................." << endl;
-            cout << "error is : " << strerror(errno) << endl;
         }
-        else
+        
+        // now the 'n' is the number of sockets ready to be proccessed.
+        // Process the first n entries in the event buffer.
+        for(int i=0;i<n;i++)
         {
-            cout << "Accepted incoming connection........." << endl;
-            connectedClientsInfo currentClient;
-            currentClient.fileDescriptor = newSocket;
-            currentClient.socketAddress = peerSocket;
-            // currentClient.socketLength = peerSocketLength;
-            clientsInfo.push_back(currentClient);
+            // the rest of the code goes here
+            // the read part and the write part
 
-            // read the contents from the connected client................................................................................
-            //  init a byte buffer
-            char readBuffer[1024];
-            // int bytesExpected = 200;
-            // int bytesRemaining = bytesExpected;
-            while (skipClient != true)
+            // Identify the socket that triggered this event.
+            const int readyFd = eventBuffer[i].data.fd;
+            // Read the readiness flags reported for this socket.
+            const auto readyEvents = eventBuffer[i].events;
+
+            if (readyFd == fileDescriptor) // Only the listener accepts connections.
             {
-                string responseBytes;
-                bool protocolFailed = false;
-                bool clientConnectionClosed = false;
-                int bytesRead = read(newSocket, &readBuffer, sizeof(readBuffer));
+                // Accept only when the listener reports a pending connection.
+                if (!(readyEvents & EPOLLIN))
+                    continue;
 
-                if (bytesRead == -1)
+                // pass in empty addr and socklen for the OS to fill them in
+                sockaddr_in peerSocket;
+                socklen_t peerSocketLength = sizeof(peerSocket);
+                int newSocket = accept4(fileDescriptor, (struct sockaddr *)&peerSocket, &peerSocketLength,SOCK_NONBLOCK);
+                int acceptError = errno; // Preserve the reason accept4 failed.
+                if (newSocket == -1)
                 {
-                    if (errno == EINTR)
+                    if (acceptError == EAGAIN || acceptError == EWOULDBLOCK) // No connections are waiting to be accepted.
+                        continue; // Process the next ready event.
+                    if (acceptError == EINTR) // A signal interrupted accept4().
                     {
                         if (SIGINT_SIGNAL)
-                        {
-                            skipClient = true;
                             break;
-                        }
                         else
                             continue;
                     }
-                    cout << "Error reading bytes from connection........." << strerror(errno) << endl;
-                    errno = 0;
-                    skipClient = true;
-                    // remove client connection
-                    for (auto it = clientsInfo.begin(); it < clientsInfo.end(); it++)
+                    cout << "Error accepting connection from client................." << endl;
+                    cout << "error is : " << strerror(acceptError) << endl; // Report the saved accept4() error.
+                }
+                else
+                {
+                    // register the new socket into epoll
+                    struct epoll_event ev{}; // Clear the event mask and data before registration.
+                    ev.events = EPOLLIN;
+                    ev.data.fd = newSocket;
+                    int statusOfEpollRegistration = epoll_ctl(epollFileDescriptor, EPOLL_CTL_ADD, newSocket, &ev);
+                    if (statusOfEpollRegistration == -1)
                     {
-                        int fd = (*it).fileDescriptor;
-                        if (fd == newSocket)
-                        {
-                            clientsInfo.erase(it);
-                            break;
-                        }
+                        int error = errno;
+                        cerr << error << endl;
+                        cout << "Error registering socket onto epoll" << endl;
+                        close(newSocket); // Release the client socket that epoll could not register.
+                        continue; // Keep the server running and process the next event.
                     }
-                    // close the client connection
-                    int status = close(newSocket);
-                    if (status == 0)
-                        cout << "close client connection successfully.........." << endl;
+
+                    cout << "Accepted incoming connection........." << endl;
+                    connectedClientsInfo currentClient;
+                    currentClient.fileDescriptor = newSocket;
+                    currentClient.socketAddress = peerSocket;
+                    // currentClient.socketLength = peerSocketLength;
+                    clientsInfo.push_back(std::move(currentClient)); // Transfer ownership of this client's parser.
+                }
+                continue; // Wait for a separate client event before reading.
+            }
+            else // Handle an existing connection using the FD returned by epoll.
+            {
+                auto it = clientsInfo.begin(); // Look up the saved state for this event.
+                while (it != clientsInfo.end() && it->fileDescriptor != readyFd) // Match the connected socket.
+                    ++it; // Check the next client.
+                if (it == clientsInfo.end()) // Ignore events for clients already removed.
+                    continue; // Move to the next ready socket.
+
+                RespProtocol &protocol = *it->protocol; // Resume parsing this client's request.
+                string &responseBytes = it->responseBytes; // Keep unsent bytes across events.
+                size_t &totalBytesWritten = it->totalBytesWritten; // Resume partial writes at this offset.
+                bool &protocolFailed = it->protocolFailed; // Remember if the last reply is an error.
+                bool skipClient = readyEvents & (EPOLLERR | EPOLLHUP); // Drop failed or hung-up sockets.
+                bool wasReading = responseBytes.empty(); // Pause reads while a reply is pending.
+
+                if (!skipClient && wasReading && (readyEvents & EPOLLIN)) // Read one chunk per event for fairness.
+                {
+                    char readBuffer[1024];
+                    int bytesRead = read(readyFd, readBuffer, sizeof(readBuffer)); // Read from the ready client.
+                    if (bytesRead == -1)
+                    {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) // No bytes available yet.
+                            continue; // Keep the connection and its parser.
+                        cout << "Error reading bytes from connection........." << strerror(errno) << endl;
+                        skipClient = true;
+                    }
+                    else if (bytesRead == 0)
+                    {
+                        skipClient = true; // The peer finished sending data.
+                    }
                     else
                     {
-                        cout << "error closing client connection : " << strerror(errno) << endl;
-                        errno = 0;
-                    }
-                    break;
-                }
-                else if (bytesRead == 0)
-                {
+                        cout << "Read " << bytesRead << " bytes from buffer" << endl;
 
-                    cout << "EOF or no data to read currently,client has closed connection........." << endl;
-                    // close connection and remove the client from clientsInfo
-                    for (auto p = clientsInfo.begin(); p < clientsInfo.end(); p++)
-                    {
-                        if ((*p).fileDescriptor == newSocket)
+
+                        // if any error, sets the bool protocolError to true;
+                        protocol.feed(readBuffer, bytesRead);
+                        // gets caught in the next if block
+                        if (protocol.hasError())
                         {
-                            clientsInfo.erase(p);
-                            cout << "removed the client from tracking since connection closed........" << endl;
-                            break;
+                            // if protocol error(error in sending the commands)
+                            respValueStruct protocolErrorResponse;
+                            protocolErrorResponse.dataType = error;
+                            protocolErrorResponse.respValue = string("ERR Protocol error");
+                            responseBytes += serializer(protocolErrorResponse);
+                            protocolFailed = true;
+                        }
+                        else
+                        {
+                            // process the commands from queue
+                            while (protocol.hasValue())
+                            {
+                                // get request from queue
+                                respValueStruct request = protocol.getValue();
+                                // send the request to the command dispatcher
+                                respValueStruct response = dispatcher.execute(request);
+                                // serialize the response from the
+                                // command dispatcher and add it to the reponse bytes to be written back to the client.
+                                responseBytes += serializer(response);
+                            }
                         }
                     }
-                    // close connection
-                    int status = close(newSocket);
+                }
+
+                if (!skipClient && !responseBytes.empty()) // Send new replies or resume a pending write.
+                {
+                    size_t totalBytesToWrite = responseBytes.size();
+                    size_t bytesRemainingToWrite = totalBytesToWrite - totalBytesWritten;
+                    // Suppress SIGPIPE if the client disconnects during the send.
+                    ssize_t bytesWritten = send(readyFd, responseBytes.data() + totalBytesWritten, bytesRemainingToWrite, MSG_NOSIGNAL);
+                    if (bytesWritten == -1)
+                    {
+                        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) // Retry temporary errors on EPOLLOUT.
+                        {
+                            cout << "Error writing bytes from connection........." << strerror(errno) << endl;
+                            skipClient = true;
+                        }
+                    }
+                    else if (bytesWritten == 0)
+                    {
+                        cout << "Write returned 0 bytes........." << endl;
+                        skipClient = true;
+                    }
+                    else // Record only the bytes accepted by the kernel.
+                    {
+                        cout << "Wrote " << bytesWritten << " bytes" << endl;
+                        totalBytesWritten += static_cast<size_t>(bytesWritten);
+                        if (totalBytesWritten == totalBytesToWrite) // All queued replies have been sent.
+                        {
+                            responseBytes.clear(); // Reuse the buffer for the next request.
+                            totalBytesWritten = 0; // Start the next reply at the beginning.
+                            skipClient = protocolFailed; // Disconnect after delivering a protocol error.
+                        }
+                    }
+                }
+
+                if (!skipClient && wasReading != responseBytes.empty()) // Update epoll only when switching between reads and writes.
+                {
+                    struct epoll_event clientEvent{}; // Prepare the new interest mask.
+                    clientEvent.data.fd = readyFd; // Keep the same client identifier.
+                    clientEvent.events = responseBytes.empty() ? EPOLLIN : EPOLLOUT; // Resume reads once the reply drains.
+                    if (epoll_ctl(epollFileDescriptor, EPOLL_CTL_MOD, readyFd, &clientEvent) == -1) // Check the interest change.
+                    {
+                        cerr << "Error updating client events " << strerror(errno) << endl; // Report the failed update.
+                        skipClient = true; // Avoid leaving a client stuck waiting for the wrong event.
+                    }
+                }
+                if (skipClient) // Clean up only the affected client.
+                {
+                    clientsInfo.erase(it); // Release its parser and queued replies.
+                    int status = close(readyFd); // Closing this socket also removes it from epoll.
                     if (status == 0)
                         cout << "closed connection with client successfully.........." << endl;
                     else
                         cout << "error closing connection with client.........." << endl;
-                    skipClient = true;
-                    break;
-                }
-                // else
-                //     cout<<"Read "<<bytesRead<<" bytes from buffer"<<endl;
-                else
-                {
-                    cout << "Read " << bytesRead << " bytes from buffer" << endl;
-                    
-
-                    // if any error, sets the bool protocolError to true;
-                    protocol.feed(readBuffer, bytesRead);
-                    // gets caught in the next if block
-                    if (protocol.hasError())
-                    {
-                        // if protocol error(error in sending the commands)
-                        respValueStruct protocolErrorResponse;
-                        protocolErrorResponse.dataType = error;
-                        protocolErrorResponse.respValue = string("ERR Protocol error");
-                        responseBytes += serializer(protocolErrorResponse);
-                        protocolFailed = true;
-                    }
-                    else
-                    {
-                        // process the commands from queue
-                        while (protocol.hasValue())
-                        {
-                            // get request from queue
-                            respValueStruct request = protocol.getValue();
-                            // send the request to the command dispatcher
-                            respValueStruct response = dispatcher.execute(request);
-                            // serialize the response from the 
-                            // command dispatcher and add it to the reponse bytes to be written back to the client.
-                            responseBytes += serializer(response);
-                        }
-                    }
-                }
-                // write from buffer to client .........................................................................
-                if (skipClient != true)
-                {
-                    size_t totalBytesWritten = 0;
-                    size_t totalBytesToWrite = responseBytes.size();
-                    while (totalBytesWritten < totalBytesToWrite)
-                    {
-                        size_t bytesRemainingToWrite = totalBytesToWrite - totalBytesWritten;
-                        // .data return pointer to the 1st character of the string
-                        // write from the position of new bytes to write which is buffer[0] + totalBytesWritten
-                        ssize_t bytesWritten = write(newSocket,responseBytes.data() + totalBytesWritten,bytesRemainingToWrite);
-                        if (bytesWritten == -1)
-                        {
-                            if (errno == EINTR)
-                            {
-                                if (SIGINT_SIGNAL)
-                                {
-                                    skipClient = true;
-                                    break;
-                                }
-                                else
-                                    continue;
-                            }
-                            cout << "Error writing bytes from connection........." << strerror(errno) << endl;
-                            errno = 0;
-                            skipClient = true;
-                            // remove client connection
-                            for (auto it = clientsInfo.begin(); it < clientsInfo.end(); it++)
-                            {
-                                int fd = (*it).fileDescriptor;
-                                if (fd == newSocket)
-                                {
-                                    clientsInfo.erase(it);
-                                    break;
-                                }
-                            }
-                            // close the client connection
-                            int status = close(newSocket);
-                            clientConnectionClosed = true;
-                            if (status == 0)
-                                cout << "close client connection successfully.........." << endl;
-                            else
-                            {
-                                int error = errno;
-                                cout << "error closing client connection : " << strerror(errno) << endl;
-                                errno = 0;
-                            }
-                            break;
-                        }
-                        else if (bytesWritten == 0)
-                        {
-                            cout << "Write returned 0 bytes........." << endl;
-                            skipClient = true;
-                            break;
-                        }
-                        cout << "Wrote " << bytesWritten << " bytes" << endl;
-                        totalBytesWritten += static_cast<size_t>(bytesWritten);
-                    }
-                }
-
-                if (protocolFailed)
-                {
-                    for (auto it = clientsInfo.begin(); it < clientsInfo.end(); it++)
-                    {
-                        if (it->fileDescriptor == newSocket)
-                        {
-                            clientsInfo.erase(it);
-                            break;
-                        }
-                    }
-
-                    if (!clientConnectionClosed)
-                    {
-                        int status = close(newSocket);
-                        if (status == 0)
-                            cout << "close client connection successfully.........." << endl;
-                        else
-                            cout << "error closing client connection : " << strerror(errno) << endl;
-                    }
-                    skipClient = true;
                 }
             }
         }
     }
-    if (SIGINT_SIGNAL)
     {
         // clear all the client connections
         for (auto it = clientsInfo.begin(); it < clientsInfo.end(); it++)
@@ -364,6 +373,11 @@ int main(int argc, char *argv[])
             cout << "closed listener socket" << endl;
         else
             cout << "error closing listener socket..........." << endl;
+        status = close(epollFileDescriptor);
+        if (status == 0)
+            cout << "closed epoll socket" << endl;
+        else
+            cout << "error closing epoll socket" << endl;
     }
     return 0;
 }
